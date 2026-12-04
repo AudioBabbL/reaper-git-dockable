@@ -130,6 +130,18 @@ bool Store::load()
           hostKeys_[item.key()] = item.value().get<std::string>();
 
     currentRepository_ = root.value("current_repository", std::string());
+
+    panelWindow_ = PanelWindowState{};
+    if (root.contains("panel") && root["panel"].is_object())
+    {
+      const auto &panel = root["panel"];
+      panelWindow_.docked = panel.value("docked", false);
+      panelWindow_.whichdock = panel.value("whichdock", 0);
+      panelWindow_.left = panel.value("left", 0);
+      panelWindow_.top = panel.value("top", 0);
+      panelWindow_.right = panel.value("right", 0);
+      panelWindow_.bottom = panel.value("bottom", 0);
+    }
   }
   catch (const std::exception &)
   {
@@ -167,6 +179,13 @@ bool Store::save() const
 
   root["current_repository"] = currentRepository_;
 
+  root["panel"] = {{"docked", panelWindow_.docked},
+                   {"whichdock", panelWindow_.whichdock},
+                   {"left", panelWindow_.left},
+                   {"top", panelWindow_.top},
+                   {"right", panelWindow_.right},
+                   {"bottom", panelWindow_.bottom}};
+
   const std::string path = filePath();
   util::makeDirs(util::dirName(path));
 
@@ -174,6 +193,12 @@ bool Store::save() const
   if (!out) return false;
   out << root.dump(2) << "\n";
   return out.good();
+}
+
+void Store::setPanelWindow(const PanelWindowState &state)
+{
+  ensureLoaded();
+  panelWindow_ = state;
 }
 
 const std::string *Store::hostKey(const std::string &host) const

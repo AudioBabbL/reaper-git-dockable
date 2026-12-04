@@ -27,6 +27,7 @@
 
 #include "git_service.h"
 #include "panel.h"
+#include "toolbar_icons_data.h"
 
 // SWELL (REAPER's Win32 emulation on Linux) only knows the older MIIM_TYPE
 // spelling; real Win32 headers provide both.
@@ -172,11 +173,22 @@ void menuHook(const char *menuId, void *menu, int flag)
 
   if (menuHasCommand(fileMenu, g_panelCommand))
   {
+    // flag 1 is when the menu is about to show: set the toggle tick here.
+    if (flag == 1)
+    {
+      CheckMenuItem(fileMenu, static_cast<UINT>(g_panelCommand),
+                    MF_BYCOMMAND | (panel::isOpen() ? MF_CHECKED : MF_UNCHECKED));
+    }
     logLine("menu: id='" + id + "' flag=" + std::to_string(flag) + " entry already present");
     return;
   }
 
   addGitMenu(fileMenu);
+  if (flag == 1)
+  {
+    CheckMenuItem(fileMenu, static_cast<UINT>(g_panelCommand),
+                  MF_BYCOMMAND | (panel::isOpen() ? MF_CHECKED : MF_UNCHECKED));
+  }
   logLine("menu: id='" + id + "' flag=" + std::to_string(flag) + " entry added");
 }
 
@@ -187,16 +199,37 @@ bool commandHook(int command, int flag)
 
   if (command == g_panelCommand)
   {
-    logLine("command: panel requested");
-    panel::open();
+    logLine("command: panel toggled");
+    panel::toggle();
     return true;
   }
 
   return false;
 }
 
+// -1 = not ours; 0 = off; 1 = on. Returning 0 for foreign commands would steal
+// every other extension's toggle state.
+int toggleActionCallback(int commandId)
+{
+  if (commandId != g_panelCommand) return -1;
+  return panel::isOpen() ? 1 : 0;
+}
+
+// Default toolbar icon for our command. REAPER loads
+// Data/toolbar_icons/<name>.png (+ 150/ and 200/).
+//
+// toolbar_icon_map supplies the filename; unlike a manually assigned Data
+// icon, REAPER will not auto-pick <name>_on.png from toggleaction alone, so
+// return the lit strip ourselves when the panel is open. `state` is the
+// button visual index (0 normal / 1 hover / 2 pressed), not the toggle.
+const char *toolbarIconMap(const char * /*toolbarName*/, int commandId, int /*state*/)
+{
+  if (commandId != g_panelCommand) return nullptr;
+  return panel::isOpen() ? toolbar_icons::iconNameOn() : toolbar_icons::iconName();
+}
+
 // No default keyboard shortcut; the accelerator exists so the action is listed
-// (and bindable) in the Actions window.
+// (and bindable) in the Actions window. Toggle state comes from toggleaction.
 gaccel_register_t g_panelAccel = {{0, 0, 0}, "Git: Panel"};
 
 // REAPER calls this periodically on the main thread; the panel uses it to
@@ -207,11 +240,13 @@ void unregisterAll()
 {
   if (!plugin_register) return; // API never loaded, nothing to undo
 
-  panel::close();
+  panel::unregisterHost();
 
   plugin_register("-timer", reinterpret_cast<void *>(timerProc));
   plugin_register("-hookcustommenu", reinterpret_cast<void *>(menuHook));
   plugin_register("-hookcommand", reinterpret_cast<void *>(commandHook));
+  plugin_register("-toggleaction", reinterpret_cast<void *>(toggleActionCallback));
+  plugin_register("-toolbar_icon_map", reinterpret_cast<void *>(toolbarIconMap));
   plugin_register("-gaccel", &g_panelAccel);
 
   g_panelCommand = 0;
@@ -260,6 +295,7 @@ REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hInstance, reaper_plugin_info_t
   logLine("entry: command id " + std::to_string(g_panelCommand));
 
   g_panelAccel.accel.cmd = static_cast<WORD>(g_panelCommand);
+  panel::setActionCommand(g_panelCommand);
 
   if (!plugin_register("gaccel", &g_panelAccel))
   {
@@ -270,6 +306,16 @@ REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hInstance, reaper_plugin_info_t
   if (!plugin_register("hookcommand", reinterpret_cast<void *>(commandHook)))
   {
     logLine("entry: hookcommand registration failed");
+    return 0;
+  }
+  if (!plugin_register("toggleaction", reinterpret_cast<void *>(toggleActionCallback)))
+  {
+    logLine("entry: toggleaction registration failed");
+    return 0;
+  }
+  if (!plugin_register("toolbar_icon_map", reinterpret_cast<void *>(toolbarIconMap)))
+  {
+    logLine("entry: toolbar_icon_map registration failed");
     return 0;
   }
   if (!plugin_register("hookcustommenu", reinterpret_cast<void *>(menuHook)))
@@ -284,6 +330,16 @@ REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_HINSTANCE hInstance, reaper_plugin_info_t
   plugin_register("timer", reinterpret_cast<void *>(timerProc));
 
   plugin_register("ext_name", const_cast<char *>("reaper_git"));
+
+  // Extract embedded toolbar PNGs into Data/toolbar_icons before REAPER
+  // resolves toolbar_icon_map names.
+  toolbar_icons::installToResourcePath();
+  logLine("entry: toolbar icons installed");
+
+  // Docker + screenset identity must be registered even before the panel HWND
+  // exists, so REAPER can restore visibility across sessions.
+  panel::registerHost();
+  logLine("entry: screenset registered");
 
   logLine("entry: ready");
   return 1;

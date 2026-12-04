@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -19,7 +20,66 @@ namespace ui
 namespace
 {
 
+// Active layout scale (1.0 = 96 DPI). Updated by updateScale().
+double g_scale = 1.0;
+HWND g_scaleHwnd = nullptr;
+
 #ifdef _WIN32
+using GetDpiForWindowFn = UINT(WINAPI *)(HWND);
+using GetDpiForMonitorFn = HRESULT(WINAPI *)(HMONITOR, int, UINT *, UINT *);
+
+GetDpiForWindowFn loadGetDpiForWindow()
+{
+  static GetDpiForWindowFn fn = nullptr;
+  static bool tried = false;
+  if (!tried)
+  {
+    tried = true;
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+      fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(user32, "GetDpiForWindow"));
+  }
+  return fn;
+}
+
+GetDpiForMonitorFn loadGetDpiForMonitor()
+{
+  static GetDpiForMonitorFn fn = nullptr;
+  static bool tried = false;
+  if (!tried)
+  {
+    tried = true;
+    if (HMODULE shcore = LoadLibraryW(L"shcore.dll"))
+      fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+  }
+  return fn;
+}
+
+UINT dpiForWindow(HWND hwnd)
+{
+  if (hwnd)
+  {
+    if (GetDpiForWindowFn fn = loadGetDpiForWindow())
+    {
+      const UINT dpi = fn(hwnd);
+      if (dpi > 0) return dpi;
+    }
+    if (HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+    {
+      if (GetDpiForMonitorFn monitorFn = loadGetDpiForMonitor())
+      {
+        UINT dpiX = 96;
+        UINT dpiY = 96;
+        // MDT_EFFECTIVE_DPI = 0
+        if (SUCCEEDED(monitorFn(monitor, 0, &dpiX, &dpiY)) && dpiX > 0) return dpiX;
+      }
+    }
+  }
+  const HDC dc = GetDC(nullptr);
+  const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+  if (dc) ReleaseDC(nullptr, dc);
+  return dpi > 0 ? static_cast<UINT>(dpi) : 96;
+}
+
 std::wstring widen(const std::string &s)
 {
   if (s.empty()) return {};
@@ -55,11 +115,16 @@ struct BlankDialogTemplate
 };
 #pragma pack(pop)
 
-BlankDialogTemplate makeTemplate()
+BlankDialogTemplate makeTemplate(bool resizable)
 {
   BlankDialogTemplate tmpl{};
   // WS_CLIPCHILDREN stops the background from painting over the controls.
-  tmpl.dlg.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME;
+  DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+  if (resizable)
+    style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+  else
+    style |= DS_MODALFRAME;
+  tmpl.dlg.style = style;
   tmpl.dlg.cdit = 0;
   tmpl.dlg.cx = 200;
   tmpl.dlg.cy = 120;
@@ -74,6 +139,8 @@ BuildProc g_builder = nullptr;
 #ifndef _WIN32
 // SWELL asks the dialog resource to create the controls. It runs before
 // WM_INITDIALOG, with the window already at its final size.
+// Scale factors stay at 1,1 so SWELL does not pre-scale child coordinates; the
+// extension applies SWELL_GetScaling256() itself via updateScale()/sx().
 void swellBuildThunk(HWND hwnd, int /*flags*/)
 {
   SWELL_MakeSetCurParms(1, 1, 0, 0, hwnd, false, false);
@@ -81,11 +148,13 @@ void swellBuildThunk(HWND hwnd, int /*flags*/)
 }
 
 SWELL_DialogResourceIndex makeResource(const char *title, int width, int height,
-                                       SWELL_DialogResourceIndex *storage)
+                                       SWELL_DialogResourceIndex *storage, bool resizable)
 {
   storage->resid = reinterpret_cast<const char *>(storage);
   storage->title = title;
-  storage->windowTypeFlags = 0; // top-level, fixed size
+  // SWELL_DLG_WS_CHILD is 1; SWELL_DLG_WS_RESIZABLE is 2. Using 1 here made
+  // the floating panel a captionless child window on Linux.
+  storage->windowTypeFlags = resizable ? SWELL_DLG_WS_RESIZABLE : 0;
   storage->createFunc = swellBuildThunk;
   storage->width = width;
   storage->height = height;
@@ -96,34 +165,102 @@ SWELL_DialogResourceIndex makeResource(const char *title, int width, int height,
 
 } // namespace
 
+void updateScale(HWND hwnd)
+{
+  g_scaleHwnd = hwnd;
+#ifdef _WIN32
+  g_scale = static_cast<double>(dpiForWindow(hwnd)) / 96.0;
+#else
+  // Creation uses SWELL_MakeSetCurParms(1,1,...), so geometry is unscaled until
+  // we apply SWELL's host scale here. Do not also multiply by a separate OS DPI.
+  const int scaling256 = SWELL_GetScaling256 ? SWELL_GetScaling256() : 256;
+  g_scale = scaling256 > 0 ? (static_cast<double>(scaling256) / 256.0) : 1.0;
+#endif
+  if (g_scale < 0.5) g_scale = 0.5;
+  if (g_scale > 8.0) g_scale = 8.0;
+}
+
+double scaleFactor() { return g_scale; }
+
+int sx(int logicalPixels)
+{
+  return static_cast<int>(std::lround(static_cast<double>(logicalPixels) * g_scale));
+}
+
+int windowDpi(HWND hwnd)
+{
+#ifdef _WIN32
+  return static_cast<int>(dpiForWindow(hwnd));
+#else
+  (void)hwnd;
+  return static_cast<int>(std::lround(scaleFactor() * 96.0));
+#endif
+}
+
+bool handleDpiChanged(HWND hwnd, WPARAM wParam, LPARAM lParam)
+{
+#ifdef _WIN32
+  if (!hwnd) return false;
+  const UINT dpi = LOWORD(wParam);
+  if (dpi > 0) g_scale = static_cast<double>(dpi) / 96.0;
+  g_scaleHwnd = hwnd;
+  if (const RECT *suggested = reinterpret_cast<const RECT *>(lParam))
+  {
+    SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                 suggested->right - suggested->left, suggested->bottom - suggested->top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+  return true;
+#else
+  (void)hwnd;
+  (void)wParam;
+  (void)lParam;
+  return false;
+#endif
+}
+
 INT_PTR showModal(HWND parent, const char *title, int width, int height, BuildProc build,
                   DLGPROC proc, LPARAM param)
 {
+  updateScale(parent);
+  const int scaledW = sx(width);
+  const int scaledH = sx(height);
   g_builder = build;
 #ifdef _WIN32
-  BlankDialogTemplate tmpl = makeTemplate();
+  BlankDialogTemplate tmpl = makeTemplate(false);
+  // Stash scaled size for applyInitialSize callers via the active scale; the
+  // dialog procedure still receives logical authoring sizes through sx().
+  (void)scaledW;
+  (void)scaledH;
+  (void)title;
   return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &tmpl.dlg, parent, proc, param);
 #else
   SWELL_DialogResourceIndex storage{};
-  makeResource(title, width, height, &storage);
+  makeResource(title, scaledW, scaledH, &storage, false);
   return SWELL_DialogBox(&storage, storage.resid, parent, proc, param);
 #endif
 }
 
 HWND createWindow(HWND parent, const char *title, int width, int height, BuildProc build,
-                  DLGPROC proc, LPARAM param)
+                  DLGPROC proc, LPARAM param, bool resizable)
 {
+  updateScale(parent);
+  const int scaledW = sx(width);
+  const int scaledH = sx(height);
   g_builder = build;
 #ifdef _WIN32
-  BlankDialogTemplate tmpl = makeTemplate();
+  BlankDialogTemplate tmpl = makeTemplate(resizable);
   // The procedure creates the controls and sizes the window in WM_INITDIALOG.
   HWND hwnd = CreateDialogIndirectParamW(GetModuleHandleW(nullptr), &tmpl.dlg, parent, proc, param);
   if (!hwnd) return nullptr;
+  (void)scaledW;
+  (void)scaledH;
+  (void)title;
   ShowWindow(hwnd, SW_SHOW);
   return hwnd;
 #else
   SWELL_DialogResourceIndex storage{};
-  makeResource(title, width, height, &storage);
+  makeResource(title, scaledW, scaledH, &storage, resizable);
   HWND hwnd = SWELL_CreateDialog(&storage, storage.resid, parent, proc, param);
   if (hwnd) ShowWindow(hwnd, SW_SHOW);
   return hwnd;
@@ -171,9 +308,12 @@ void refreshWindow(HWND hwnd)
 void applyInitialSize(HWND hwnd, const std::string &title, int width, int height)
 {
   if (!hwnd) return;
+  updateScale(hwnd);
+  const int pixelW = sx(width);
+  const int pixelH = sx(height);
 #ifdef _WIN32
   SetWindowTextW(hwnd, widen(title).c_str());
-  RECT rect{0, 0, width, height};
+  RECT rect{0, 0, pixelW, pixelH};
   const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
   const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
   AdjustWindowRectEx(&rect, style, FALSE, exStyle);
@@ -185,8 +325,8 @@ void applyInitialSize(HWND hwnd, const std::string &title, int width, int height
   // re-apply it if it differs (resizing resets the paint state).
   RECT rect{};
   GetClientRect(hwnd, &rect);
-  if (rect.right - rect.left != width || rect.bottom - rect.top != height)
-    SetWindowPos(hwnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER);
+  if (rect.right - rect.left != pixelW || rect.bottom - rect.top != pixelH)
+    SetWindowPos(hwnd, nullptr, 0, 0, pixelW, pixelH, SWP_NOMOVE | SWP_NOZORDER);
 #endif
 }
 
@@ -235,14 +375,15 @@ void setText(HWND control, const std::string &text)
 
 HFONT createFont(int height, bool bold)
 {
+  const int pixelHeight = sx(height);
 #ifdef _WIN32
   // "sans-serif" is not a family Windows knows; use the face of the dialog font
   // so bold and hint text look like the rest of the window.
-  return CreateFontW(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+  return CreateFontW(-pixelHeight, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                      DEFAULT_PITCH, L"Segoe UI");
 #else
-  return CreateFont(-height, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+  return CreateFont(-pixelHeight, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
                     DEFAULT_PITCH, "sans-serif");
 #endif
@@ -315,11 +456,14 @@ int textHeight(const std::string &value, int width, HFONT font)
 void resizeWindow(HWND hwnd, int width, int height)
 {
   if (!hwnd) return;
-  int frameWidth = width;
-  int frameHeight = height;
+  updateScale(hwnd);
+  const int pixelW = sx(width);
+  const int pixelH = sx(height);
+  int frameWidth = pixelW;
+  int frameHeight = pixelH;
 #ifdef _WIN32
   // The requested size is the content size, so add the window frame.
-  RECT rect{0, 0, width, height};
+  RECT rect{0, 0, pixelW, pixelH};
   const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
   const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
   AdjustWindowRectEx(&rect, static_cast<DWORD>(style), FALSE, static_cast<DWORD>(exStyle));
@@ -531,10 +675,16 @@ void comboClear(HWND combo)
 int comboHeight()
 {
 #ifdef _WIN32
-  return 220; // includes the dropped-down list
+  return sx(220); // includes the dropped-down list
 #else
-  return 24; // SWELL opens its own drop-down list, the control stays one row high
+  return sx(24); // SWELL opens its own drop-down list, the control stays one row high
 #endif
+}
+
+void listSetColumnWidth(HWND list, int index, int width)
+{
+  if (!list || width < 1) return;
+  ListView_SetColumnWidth(list, index, width);
 }
 
 void listAddColumn(HWND list, int index, const std::string &title, int width)

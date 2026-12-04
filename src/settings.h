@@ -33,6 +33,17 @@ struct Repository
   std::string path;
 };
 
+// Last docker / floating geometry for the panel (survives REAPER restarts).
+struct PanelWindowState
+{
+  bool docked = false;
+  int whichdock = 0;
+  int left = 0;
+  int top = 0;
+  int right = 0;
+  int bottom = 0;
+};
+
 class Store
 {
 public:
@@ -59,6 +70,10 @@ public:
   std::string &currentRepository() { return currentRepository_; }
   const std::string &currentRepository() const { return currentRepository_; }
 
+  PanelWindowState &panelWindow() { return panelWindow_; }
+  const PanelWindowState &panelWindow() const { return panelWindow_; }
+  void setPanelWindow(const PanelWindowState &state);
+
   const Repository *findRepository(const std::string &path) const;
   const Remote *findRemoteForUrl(const std::string &url) const;
   Remote *findRemote(const std::string &name);
@@ -75,6 +90,7 @@ private:
   std::vector<Repository> repositories_;
   std::map<std::string, std::string> hostKeys_;
   std::string currentRepository_;
+  PanelWindowState panelWindow_;
   bool loaded_ = false;
 };
 

@@ -11,6 +11,7 @@ from the same small set of helpers in `src/ui.cpp` and `src/panel.cpp`.
   - [Windows and dialogs](#windows-and-dialogs)
   - [Controls](#controls)
   - [Positioning](#positioning)
+  - [DPI and scaling](#dpi-and-scaling)
 - [Visual rules](#visual-rules)
 - [Interaction rules](#interaction-rules)
 - [Hint boxes](#hint-boxes)
@@ -74,11 +75,34 @@ API. New code belongs in the matching group.
 
 - `layout(Panel&)` is the only place that assigns geometry. It walks the
   sections from the top, moves every visible control and ends with a repaint.
-- It runs only at defined moments: window creation, `WM_SIZE`, a section toggle,
-  an explicit refresh, the project-load lock, and when the number of visible
-  hint lines changes. Nothing else moves controls.
+- It runs only at defined moments: window creation, `WM_SIZE`, a DPI change, a
+  section toggle, an explicit refresh, the project-load lock, scroll changes,
+  and when the number of visible hint lines changes. Nothing else moves
+  controls.
 - A collapsed section must hide its controls, not merely skip positioning them;
   leftover controls from an earlier layout are the classic bug here.
+- Layout constants are authored at 96 DPI and passed through `ui::sx()` so the
+  same numbers scale on high-DPI displays.
+- Button rows wrap when the client is too narrow; list views and their stretch
+  columns shrink with the window. Minimum floating client size is 300×320
+  logical pixels (scaled). When the content is taller than the client area
+  above the status row, the panel scrolls vertically; the status/version row
+  stays pinned to the bottom.
+
+### DPI and scaling
+
+- `ui::updateScale(hwnd)` chooses **one** scale source per platform and stores
+  it for `ui::sx()` / `ui::createFont()` / `ui::comboHeight()`:
+  - **Windows:** effective window DPI via `GetDpiForWindow` (with monitor / system
+    fallbacks), as `dpi / 96`.
+  - **SWELL (Linux/macOS):** `SWELL_GetScaling256() / 256`. Child creation uses
+    `SWELL_MakeSetCurParms(1, 1, …)` so SWELL does **not** also pre-scale
+    coordinates — that would double-scale.
+- REAPER's own UI-scale preference is not multiplied on top of those sources.
+- Windows handles `WM_DPICHANGED` (and therefore monitor moves): accept the
+  suggested rect, recreate panel fonts, then `layout()`.
+- Modal dialogs go through the same helpers when sized with
+  `applyInitialSize` / `resizeWindow`.
 
 ## Visual rules
 
@@ -164,9 +188,9 @@ evidence) or **tradeoff** (a choice this project made that can be revisited).
   Evidence: `ui::alert` and `ui::confirm` call `MessageBox` directly. Replacing
   them with themed dialogs is possible but gives up native modality and default
   button behaviour.
-- **Tradeoff:** the layout grows downwards and does not scroll. Evidence:
-  `layout` starts at a fixed top margin and adds heights. A scrollable content
-  area is a feature to add, not a platform limitation.
+- **Tradeoff:** the layout still grows downwards as a single column; overflow is
+  handled with a vertical scrollbar rather than a second layout mode. Evidence:
+  `layout` offsets rows by `scrollY` and updates `SetScrollInfo` on Windows.
 
 ## Changing the interface
 

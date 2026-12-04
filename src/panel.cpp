@@ -1,6 +1,7 @@
 #include "panel.h"
 
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -25,6 +26,15 @@
 #  define LVS_SHOWSELALWAYS 0
 #endif
 
+#ifndef WM_DPICHANGED
+#  define WM_DPICHANGED 0x02E0
+#endif
+
+#ifndef GET_X_LPARAM
+#  define GET_X_LPARAM(lp) ((int)(short)LOWORD(lp))
+#  define GET_Y_LPARAM(lp) ((int)(short)HIWORD(lp))
+#endif
+
 namespace panel
 {
 
@@ -33,6 +43,10 @@ namespace
 
 enum ControlId
 {
+  // Context-menu commands (floating docker chrome).
+  IDM_DOCK_PANEL = 9001,
+  IDM_CLOSE_PANEL = 9002,
+
   IDC_SEC_REMOTES = 1000,
   IDC_SEC_REPOS,
   IDC_SEC_PROJECT,
@@ -131,9 +145,9 @@ int hintBoxHeight(const HintBox &hint)
 {
   if (!hint.sectionOpen || hint.lineCount <= 0) return 0;
   // A Windows font is taller than SWELL's, so the row height follows the font
-  // instead of assuming 15 pixels.
-  const int line = std::max(15, ui::lineHeight(g_hintFont));
-  return 6 + hint.lineCount * line;
+  // instead of assuming 15 logical pixels.
+  const int line = std::max(ui::sx(15), ui::lineHeight(g_hintFont));
+  return ui::sx(6) + hint.lineCount * line;
 }
 
 void setHintLines(HintBox &hint, const std::vector<std::pair<std::string, std::string>> &entries)
@@ -160,16 +174,16 @@ void layoutHintBox(HintBox &hint, int x, int y, int width)
   if (height <= 0) return;
 
   ui::moveControl(hint.box, x, y, width, height);
-  const int line = std::max(15, ui::lineHeight(g_hintFont));
+  const int line = std::max(ui::sx(15), ui::lineHeight(g_hintFont));
   for (int i = 0; i < kHintLines; ++i)
   {
     const bool show = i < hint.lineCount;
     ui::setVisible(hint.lines[i].title, show);
     ui::setVisible(hint.lines[i].reason, show);
     if (!show) continue;
-    const int lineY = y + 2 + i * line;
-    ui::moveControl(hint.lines[i].title, x + 6, lineY, 74, line - 1);
-    ui::moveControl(hint.lines[i].reason, x + 82, lineY, width - 88, line - 1);
+    const int lineY = y + ui::sx(2) + i * line;
+    ui::moveControl(hint.lines[i].title, x + ui::sx(6), lineY, ui::sx(74), line - 1);
+    ui::moveControl(hint.lines[i].reason, x + ui::sx(82), lineY, width - ui::sx(88), line - 1);
   }
 }
 
@@ -268,11 +282,354 @@ struct Panel
   // the hint boxes shrink/grow with their content.
   int hintLinesTotal = 0;
 
+  // Vertical scroll when the scaled layout is taller than the client area.
+  int scrollY = 0;
+  int contentHeight = 0;
+
   std::vector<git::StashInfo> stashes;
   std::vector<git::CommitInfo> commits;
 };
 
 Panel *g_panel = nullptr;
+int g_actionCommand = 0;
+
+// Stable docker / screenset identity (persists across REAPER runs).
+const char *const kDockIdent = "reaper_git_panel";
+
+// Screenset blob (SWS-compatible layout): visible bit, docked bit, docker index,
+// floating rectangle.
+#pragma pack(push, 1)
+struct DockPersistState
+{
+  int state = 0; // bit0 visible, bit1 docked
+  int whichdock = 0;
+  int left = 0;
+  int top = 0;
+  int right = 0;
+  int bottom = 0;
+};
+#pragma pack(pop)
+
+DockPersistState g_dockState{};
+bool g_userClosed = false;
+bool g_saveStateOnDestroy = true;
+bool g_screensetRegistered = false;
+
+void destroyPanelFonts()
+{
+  if (g_hintFont)
+  {
+    DeleteObject(g_hintFont);
+    g_hintFont = nullptr;
+  }
+  if (g_hintBoldFont)
+  {
+    DeleteObject(g_hintBoldFont);
+    g_hintBoldFont = nullptr;
+  }
+  if (g_boldFont)
+  {
+    DeleteObject(g_boldFont);
+    g_boldFont = nullptr;
+  }
+}
+
+void ensurePanelFonts()
+{
+  if (!g_hintFont) g_hintFont = ui::createFont(11, false);
+  if (!g_hintBoldFont) g_hintBoldFont = ui::createFont(11, true);
+  if (!g_boldFont) g_boldFont = ui::createFont(13, true);
+}
+
+void applyFontsToPanel(Panel &p)
+{
+  ensurePanelFonts();
+  if (p.repoLabel) ui::setFont(p.repoLabel, g_boldFont);
+  HintBox *hints[] = {&p.remotesHint, &p.reposHint, &p.projectHint, &p.historyHint, &p.stashHint};
+  for (HintBox *hint : hints)
+  {
+    for (auto &line : hint->lines)
+    {
+      ui::setFont(line.title, g_hintBoldFont);
+      ui::setFont(line.reason, g_hintFont);
+    }
+  }
+}
+
+void recreatePanelFonts(Panel &p)
+{
+  destroyPanelFonts();
+  applyFontsToPanel(p);
+}
+
+bool panelIsDocked()
+{
+  if (!g_panel || !g_panel->hwnd || !DockIsChildOfDock) return false;
+  bool floating = false;
+  const int dock = DockIsChildOfDock(g_panel->hwnd, &floating);
+  return dock >= 0 && !floating;
+}
+
+void persistDockStateToSettings()
+{
+  settings::PanelWindowState state;
+  state.docked = (g_dockState.state & 2) != 0;
+  state.whichdock = g_dockState.whichdock;
+  state.left = g_dockState.left;
+  state.top = g_dockState.top;
+  state.right = g_dockState.right;
+  state.bottom = g_dockState.bottom;
+  settings::Store::get().setPanelWindow(state);
+  settings::Store::get().save();
+}
+
+void loadDockStateFromSettings()
+{
+  settings::Store::get().ensureLoaded();
+  const settings::PanelWindowState &state = settings::Store::get().panelWindow();
+  if (state.docked)
+    g_dockState.state |= 2;
+  else
+    g_dockState.state &= ~2;
+  g_dockState.whichdock = state.whichdock;
+  g_dockState.left = state.left;
+  g_dockState.top = state.top;
+  g_dockState.right = state.right;
+  g_dockState.bottom = state.bottom;
+}
+
+void captureDockStateFromWindow()
+{
+  if (!g_panel || !g_panel->hwnd) return;
+  bool floating = false;
+  const int dock = DockIsChildOfDock ? DockIsChildOfDock(g_panel->hwnd, &floating) : -1;
+  if (dock >= 0 && !floating)
+  {
+    g_dockState.state |= 2;
+    g_dockState.whichdock = dock;
+  }
+  else
+  {
+    g_dockState.state &= ~2;
+    RECT rect{};
+    GetWindowRect(g_panel->hwnd, &rect);
+    g_dockState.left = rect.left;
+    g_dockState.top = rect.top;
+    g_dockState.right = rect.right;
+    g_dockState.bottom = rect.bottom;
+  }
+  persistDockStateToSettings();
+}
+
+int saveDockState(char *buffer, int maxLen)
+{
+  if (g_panel && g_panel->hwnd && !g_userClosed)
+  {
+    captureDockStateFromWindow();
+    g_dockState.state |= 1;
+  }
+  else if (g_userClosed)
+  {
+    g_dockState.state &= ~1;
+  }
+
+  const int len = static_cast<int>(sizeof(DockPersistState));
+  if (buffer && maxLen >= len)
+  {
+    std::memcpy(buffer, &g_dockState, static_cast<std::size_t>(len));
+    for (int i = 0; i < len / static_cast<int>(sizeof(int)); ++i)
+      REAPER_MAKELEINTMEM(&reinterpret_cast<int *>(buffer)[i]);
+  }
+  persistDockStateToSettings();
+  return len;
+}
+
+void showPanelWindow(bool fromScreenset);
+void destroyPanelWindow();
+void toggleDocking();
+void notifyToolbar();
+
+void notifyToolbar()
+{
+  if (!g_actionCommand) return;
+  // section 0 = main; RefreshToolbar2 is the explicit toggle-button refresh.
+  if (RefreshToolbar2) RefreshToolbar2(0, g_actionCommand);
+  else if (RefreshToolbar) RefreshToolbar(g_actionCommand);
+}
+
+void toggleDocking()
+{
+  if (!g_panel || !g_panel->hwnd) return;
+  if (!panelIsDocked()) captureDockStateFromWindow();
+  g_saveStateOnDestroy = false;
+  destroyPanelWindow();
+  g_dockState.state ^= 2;
+  g_userClosed = false;
+  showPanelWindow(true);
+  notifyToolbar();
+}
+
+// Right-click on empty panel background: Dock/Undock + Close (same idea as
+// REAPER's floating docker chrome; docked tabs already expose that menu).
+void showPanelContextMenu(HWND hwnd, int screenX, int screenY)
+{
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+
+  const bool docked = panelIsDocked();
+  const char *dockLabel =
+      docked ? "Undock Git from Docker" : "Dock Git in Docker";
+#ifdef _WIN32
+  AppendMenuA(menu, MF_STRING, IDM_DOCK_PANEL, dockLabel);
+  AppendMenuA(menu, MF_STRING, IDM_CLOSE_PANEL, "Close window");
+#else
+  // SWELL has InsertMenu, not AppendMenu.
+  InsertMenu(menu, GetMenuItemCount(menu), MF_BYPOSITION | MF_STRING, IDM_DOCK_PANEL,
+             dockLabel);
+  InsertMenu(menu, GetMenuItemCount(menu), MF_BYPOSITION | MF_STRING, IDM_CLOSE_PANEL,
+             "Close window");
+#endif
+
+  if (screenX == -1 || screenY == -1)
+  {
+    RECT rect{};
+    GetWindowRect(hwnd, &rect);
+    screenX = rect.left + 8;
+    screenY = rect.top + 8;
+  }
+
+  const int cmd =
+      TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenX, screenY, 0, hwnd, nullptr);
+  DestroyMenu(menu);
+
+  if (cmd == IDM_DOCK_PANEL)
+    toggleDocking();
+  else if (cmd == IDM_CLOSE_PANEL)
+  {
+    g_userClosed = true;
+    DestroyWindow(hwnd);
+    notifyToolbar();
+  }
+}
+
+bool isPanelBackgroundHit(HWND hwnd, POINT screenPt)
+{
+#ifdef _WIN32
+  POINT client = screenPt;
+  ScreenToClient(hwnd, &client);
+  HWND hit = ChildWindowFromPointEx(hwnd, client, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+  // Only the dialog surface itself counts as "background".
+  return !hit || hit == hwnd;
+#else
+  // SWELL has no ChildWindowFromPoint*: use WindowFromPoint and walk parents.
+  HWND hit = WindowFromPoint(screenPt);
+  if (!hit || hit == hwnd) return true;
+  for (HWND parent = GetParent(hit); parent; parent = GetParent(parent))
+  {
+    if (parent == hwnd) return false; // landed on a child control
+  }
+  return true;
+#endif
+}
+
+void loadDockState(const char *buffer, int len)
+{
+  if (buffer && len >= static_cast<int>(sizeof(DockPersistState)))
+  {
+    DockPersistState loaded{};
+    std::memcpy(&loaded, buffer, sizeof(DockPersistState));
+    for (int i = 0; i < static_cast<int>(sizeof(DockPersistState)) / static_cast<int>(sizeof(int));
+         ++i)
+      REAPER_MAKELEINTMEM(&reinterpret_cast<int *>(&loaded)[i]);
+    g_dockState = loaded;
+  }
+  else
+  {
+    g_dockState.state &= ~1;
+  }
+
+  if (Dock_UpdateDockID) Dock_UpdateDockID(kDockIdent, g_dockState.whichdock);
+
+  if (g_dockState.state & 1)
+  {
+    const bool wasDocked = panelIsDocked();
+    const bool wantDocked = (g_dockState.state & 2) != 0;
+    if (g_panel && g_panel->hwnd &&
+        (wasDocked != wantDocked ||
+         (wasDocked && DockIsChildOfDock &&
+          DockIsChildOfDock(g_panel->hwnd, nullptr) != g_dockState.whichdock)))
+    {
+      g_saveStateOnDestroy = false;
+      destroyPanelWindow();
+    }
+    g_userClosed = false;
+    showPanelWindow(true);
+    if (g_panel && g_panel->hwnd && !wantDocked &&
+        (g_dockState.right > g_dockState.left) && (g_dockState.bottom > g_dockState.top))
+    {
+      SetWindowPos(g_panel->hwnd, nullptr, g_dockState.left, g_dockState.top,
+                   g_dockState.right - g_dockState.left, g_dockState.bottom - g_dockState.top,
+                   SWP_NOZORDER);
+    }
+  }
+  else if (g_panel && g_panel->hwnd)
+  {
+    g_userClosed = true;
+    destroyPanelWindow();
+  }
+}
+
+LRESULT screensetCallback(int action, const char * /*id*/, void * /*param*/, void *actionParm,
+                           int actionParmSize)
+{
+  switch (action)
+  {
+    case SCREENSET_ACTION_GETHWND:
+      return reinterpret_cast<LRESULT>(g_panel ? g_panel->hwnd : nullptr);
+    case SCREENSET_ACTION_IS_DOCKED:
+      return panelIsDocked() ? 1 : 0;
+    case SCREENSET_ACTION_SWITCH_DOCK:
+      if (g_panel && g_panel->hwnd) toggleDocking();
+      break;
+    case SCREENSET_ACTION_LOAD_STATE:
+      loadDockState(static_cast<const char *>(actionParm), actionParmSize);
+      break;
+    case SCREENSET_ACTION_SAVE_STATE:
+      return saveDockState(static_cast<char *>(actionParm), actionParmSize);
+    case SCREENSET_ACTION_WANT_STATE_SIZE:
+      return static_cast<LRESULT>(sizeof(DockPersistState));
+    default:
+      break;
+  }
+  return 0;
+}
+
+void updateScrollBar(Panel &p)
+{
+  if (!p.hwnd) return;
+  RECT client{};
+  GetClientRect(p.hwnd, &client);
+  const int statusH = ui::sx(22);
+  const int viewH =
+      std::max(0, static_cast<int>(client.bottom - client.top) - statusH - ui::sx(4));
+  const int maxScroll = std::max(0, p.contentHeight - viewH);
+  if (p.scrollY > maxScroll) p.scrollY = maxScroll;
+  if (p.scrollY < 0) p.scrollY = 0;
+
+#ifdef _WIN32
+  SCROLLINFO info{};
+  info.cbSize = sizeof(info);
+  info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL;
+  info.nMin = 0;
+  info.nMax = std::max(0, p.contentHeight - 1);
+  info.nPage = static_cast<UINT>(viewH);
+  info.nPos = p.scrollY;
+  SetScrollInfo(p.hwnd, SB_VERT, &info, TRUE);
+  ShowScrollBar(p.hwnd, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
+#else
+  (void)maxScroll;
+#endif
+}
 
 settings::Store &store() { return settings::Store::get(); }
 
@@ -851,20 +1208,66 @@ int sumHintLines(const Panel &p)
   return total;
 }
 
+void fitListColumns(HWND list, int listWidth, const int *logicalWidths, int count, int stretchCol)
+{
+  if (!list || count <= 0 || listWidth <= 0) return;
+  const int avail = std::max(ui::sx(40), listWidth - ui::sx(24));
+  int fixed = 0;
+  for (int i = 0; i < count; ++i)
+  {
+    if (i == stretchCol) continue;
+    fixed += ui::sx(logicalWidths[i]);
+  }
+  for (int i = 0; i < count; ++i)
+  {
+    const int width =
+        (i == stretchCol) ? std::max(ui::sx(40), avail - fixed) : ui::sx(logicalWidths[i]);
+    ui::listSetColumnWidth(list, i, width);
+  }
+}
+
+// Places controls left-to-right and wraps when the next would pass x+w.
+int placeWrapped(int x, int y, int w, int rowH, int gap,
+                 std::initializer_list<std::pair<HWND, int>> items)
+{
+  int cx = x;
+  int cy = y;
+  bool rowStarted = false;
+  for (const auto &item : items)
+  {
+    if (!item.first) continue;
+    const int bw = std::min(item.second, w);
+    if (rowStarted && cx + bw > x + w)
+    {
+      cy += rowH + gap;
+      cx = x;
+      rowStarted = false;
+    }
+    ui::moveControl(item.first, cx, cy, bw, rowH);
+    cx += bw + gap;
+    rowStarted = true;
+  }
+  return rowStarted ? cy + rowH : cy;
+}
+
 void layout(Panel &p)
 {
   if (!p.hwnd || !p.remotesHeader) return;
+  ui::updateScale(p.hwnd);
+
   RECT client{};
   GetClientRect(p.hwnd, &client);
-  int width = client.right - client.left;
-  if (width < 480) width = 480;
+  // Use the real client width so lists/controls shrink with the window. Min
+  // size is enforced by WM_GETMINMAXINFO when floating.
+  const int width = std::max(ui::sx(80), static_cast<int>(client.right - client.left));
 
-  const int x = 10;
-  const int w = width - 20;
-  const int rowH = 24;
-  const int gap = 5;
-  const int sectionGap = 12;
-  int y = 8;
+  const int x = ui::sx(10);
+  const int w = std::max(ui::sx(40), width - ui::sx(20));
+  const int rowH = ui::sx(24);
+  const int gap = ui::sx(5);
+  const int sectionGap = ui::sx(12);
+  const int statusH = ui::sx(22);
+  int y = ui::sx(8) - p.scrollY;
 
   auto placeRow = [&](HWND control) {
     ui::moveControl(control, x, y, w, rowH);
@@ -882,14 +1285,18 @@ void layout(Panel &p)
   placeRow(p.remotesHeader);
   if (p.remotesOpen)
   {
-    ui::moveControl(p.addRemote, x, y, 110, rowH);
-    layoutHintBox(p.remotesHint, x + 118, y, w - 118);
-    y += std::max(rowH, hintBoxHeight(p.remotesHint)) + gap;
+    y = placeWrapped(x, y, w, rowH, gap, {{p.addRemote, ui::sx(110)}});
+    layoutHintBox(p.remotesHint, x, y + gap, w);
+    y += gap + std::max(0, hintBoxHeight(p.remotesHint)) + gap;
 
-    ui::moveControl(p.remoteList, x, y, w, 92);
-    y += 92 + gap;
+    ui::moveControl(p.remoteList, x, y, w, ui::sx(92));
+    {
+      const int cols[] = {140, 380, 120, 90};
+      fitListColumns(p.remoteList, w, cols, 4, 1);
+    }
+    y += ui::sx(92) + gap;
 
-    ui::moveControl(p.removeRemote, x, y, 110, rowH);
+    ui::moveControl(p.removeRemote, x, y, ui::sx(110), rowH);
     y += rowH + sectionGap;
     showSection({p.addRemote, p.remoteList, p.removeRemote}, true);
   }
@@ -904,17 +1311,21 @@ void layout(Panel &p)
   placeRow(p.reposHeader);
   if (p.reposOpen)
   {
-    ui::moveControl(p.addLocalRepo, x, y, 130, rowH);
-    ui::moveControl(p.cloneRepo, x + 138, y, 150, rowH);
-    layoutHintBox(p.reposHint, x + 296, y, w - 296);
-    y += std::max(rowH, hintBoxHeight(p.reposHint)) + gap;
+    y = placeWrapped(x, y, w, rowH, gap,
+                     {{p.addLocalRepo, ui::sx(130)}, {p.cloneRepo, ui::sx(150)}});
+    layoutHintBox(p.reposHint, x, y + gap, w);
+    y += gap + std::max(0, hintBoxHeight(p.reposHint)) + gap;
 
-    ui::moveControl(p.repoList, x, y, w, 92);
-    y += 92 + gap;
+    ui::moveControl(p.repoList, x, y, w, ui::sx(92));
+    {
+      const int cols[] = {140, 200, 560};
+      fitListColumns(p.repoList, w, cols, 3, 2);
+    }
+    y += ui::sx(92) + gap;
 
-    ui::moveControl(p.openProjectButton, x, y, 110, rowH);
-    ui::moveControl(p.removeRepo, x + 118, y, 110, rowH);
-    y += rowH + sectionGap;
+    y = placeWrapped(x, y, w, rowH, gap,
+                     {{p.openProjectButton, ui::sx(110)}, {p.removeRepo, ui::sx(110)}});
+    y += sectionGap;
     showSection({p.addLocalRepo, p.cloneRepo, p.repoList, p.openProjectButton, p.removeRepo},
                 true);
   }
@@ -946,18 +1357,18 @@ void layout(Panel &p)
     for (HWND control : projectControls) ui::setVisible(control, false);
     ui::setVisible(p.addGitButton, false);
     ui::setVisible(p.projectMessage, true);
-    ui::moveControl(p.projectMessage, x, y, w, 26);
+    ui::moveControl(p.projectMessage, x, y, w, ui::sx(26));
     hideHintBox(p.projectHint);
-    y += 26 + sectionGap;
+    y += ui::sx(26) + sectionGap;
   }
   else if (p.projectState == ProjectState::NotARepository)
   {
     for (HWND control : projectControls) ui::setVisible(control, false);
     ui::setVisible(p.projectMessage, false);
     ui::setVisible(p.addGitButton, true);
-    ui::moveControl(p.addGitButton, x, y, 200, 26);
+    ui::moveControl(p.addGitButton, x, y, std::min(ui::sx(200), w), ui::sx(26));
     hideHintBox(p.projectHint);
-    y += 26 + sectionGap;
+    y += ui::sx(26) + sectionGap;
   }
   else
   {
@@ -965,32 +1376,38 @@ void layout(Panel &p)
     ui::setVisible(p.projectMessage, false);
     ui::setVisible(p.addGitButton, false);
 
-    ui::moveControl(p.repoLabel, x, y, w, 20);
-    y += 20 + gap;
+    ui::moveControl(p.repoLabel, x, y, w, ui::sx(20));
+    y += ui::sx(20) + gap;
 
-    ui::moveControl(p.branchLabel, x, y, 60, rowH);
-    ui::moveControl(p.branchCombo, x + 62, y, 300, ui::comboHeight());
+    const int branchLabelW = ui::sx(60);
+    ui::moveControl(p.branchLabel, x, y, branchLabelW, rowH);
+    ui::moveControl(p.branchCombo, x + branchLabelW + ui::sx(2), y,
+                    std::max(ui::sx(80), w - branchLabelW - ui::sx(2)), ui::comboHeight());
     y += rowH + gap;
 
-    ui::moveControl(p.trackLabel, x, y, 220, rowH);
-    ui::moveControl(p.fetchTimeLabel, x + 226, y, 220, rowH);
-    ui::moveControl(p.fetchButton, x + 454, y, 90, rowH);
-    ui::moveControl(p.pullButton, x + 550, y, 90, rowH);
-    ui::moveControl(p.pushButton, x + 646, y, 90, rowH);
-    y += rowH + gap;
+    y = placeWrapped(x, y, w, rowH, gap,
+                     {{p.trackLabel, std::min(ui::sx(220), w)},
+                      {p.fetchTimeLabel, std::min(ui::sx(220), w)},
+                      {p.fetchButton, ui::sx(90)},
+                      {p.pullButton, ui::sx(90)},
+                      {p.pushButton, ui::sx(90)}});
+    y += gap;
 
     layoutHintBox(p.projectHint, x, y, w);
     y += hintBoxHeight(p.projectHint) + gap;
 
-    // "Behind" commits get their own list, only when there are any.
     ui::setVisible(p.incomingLabel, p.hasIncoming);
     ui::setVisible(p.incomingList, p.hasIncoming);
     if (p.hasIncoming)
     {
-      ui::moveControl(p.incomingLabel, x, y, w, 18);
-      y += 18 + gap;
-      ui::moveControl(p.incomingList, x, y, w, 80);
-      y += 80 + gap;
+      ui::moveControl(p.incomingLabel, x, y, w, ui::sx(18));
+      y += ui::sx(18) + gap;
+      ui::moveControl(p.incomingList, x, y, w, ui::sx(80));
+      {
+        const int cols[] = {80, 470, 130, 130};
+        fitListColumns(p.incomingList, w, cols, 4, 1);
+      }
+      y += ui::sx(80) + gap;
     }
     y += sectionGap;
   }
@@ -999,20 +1416,29 @@ void layout(Panel &p)
   placeRow(p.historyHeader);
   if (p.historyOpen)
   {
-    ui::moveControl(p.commitButton, x, y, 110, rowH);
-    ui::moveControl(p.clearChangesButton, x + 118, y, 190, rowH);
-    layoutHintBox(p.historyHint, x + 316, y, w - 316);
-    y += std::max(rowH, hintBoxHeight(p.historyHint)) + gap;
+    if (p.hasUncommittedChanges)
+    {
+      y = placeWrapped(x, y, w, rowH, gap,
+                       {{p.commitButton, ui::sx(110)}, {p.clearChangesButton, ui::sx(190)}});
+    }
+    else
+    {
+      y = placeWrapped(x, y, w, rowH, gap, {{p.commitButton, ui::sx(110)}});
+    }
+    layoutHintBox(p.historyHint, x, y + gap, w);
+    y += gap + std::max(0, hintBoxHeight(p.historyHint)) + gap;
 
-    ui::moveControl(p.historyList, x, y, w, 180);
-    y += 180 + gap;
+    ui::moveControl(p.historyList, x, y, w, ui::sx(180));
+    {
+      const int cols[] = {40, 75, 470, 130, 130};
+      fitListColumns(p.historyList, w, cols, 5, 2);
+    }
+    y += ui::sx(180) + gap;
 
-    ui::moveControl(p.previewButton, x, y, 110, rowH);
+    ui::moveControl(p.previewButton, x, y, ui::sx(110), rowH);
     y += rowH + sectionGap;
 
     showSection({p.commitButton, p.historyList, p.previewButton}, true);
-    // The "Clear uncommited changes" button only exists while there is
-    // something to clear.
     ui::setVisible(p.clearChangesButton, p.hasUncommittedChanges);
   }
   else
@@ -1026,14 +1452,18 @@ void layout(Panel &p)
   placeRow(p.stashHeader);
   if (p.stashOpen)
   {
-    ui::moveControl(p.stashLabel, x, y, w, 18);
-    y += 18 + gap;
-    ui::moveControl(p.stashList, x, y, w, 92);
-    y += 92 + gap;
+    ui::moveControl(p.stashLabel, x, y, w, ui::sx(18));
+    y += ui::sx(18) + gap;
+    ui::moveControl(p.stashList, x, y, w, ui::sx(92));
+    {
+      const int cols[] = {70, 420, 120, 130, 120};
+      fitListColumns(p.stashList, w, cols, 5, 1);
+    }
+    y += ui::sx(92) + gap;
 
-    ui::moveControl(p.recoverButton, x, y, 110, rowH);
-    layoutHintBox(p.stashHint, x + 118, y, w - 118);
-    y += std::max(rowH, hintBoxHeight(p.stashHint)) + sectionGap;
+    y = placeWrapped(x, y, w, rowH, gap, {{p.recoverButton, ui::sx(110)}});
+    layoutHintBox(p.stashHint, x, y + gap, w);
+    y += gap + std::max(0, hintBoxHeight(p.stashHint)) + sectionGap;
     showSection({p.stashLabel, p.stashList, p.recoverButton}, true);
   }
   else
@@ -1043,8 +1473,13 @@ void layout(Panel &p)
     y += sectionGap;
   }
 
-  ui::moveControl(p.statusLabel, x, client.bottom - 22, w - 90, 18);
-  ui::moveControl(p.versionLabel, x + w - 90, client.bottom - 22, 90, 18);
+  p.contentHeight = y + p.scrollY + ui::sx(8);
+  updateScrollBar(p);
+
+  const int versionW = std::min(ui::sx(90), w / 3);
+  ui::moveControl(p.statusLabel, x, client.bottom - statusH, std::max(ui::sx(40), w - versionW),
+                  ui::sx(18));
+  ui::moveControl(p.versionLabel, x + w - versionW, client.bottom - statusH, versionW, ui::sx(18));
 
 #ifdef _WIN32
   // A moved list view keeps the pixels of its old position until it is
@@ -2317,10 +2752,8 @@ void buildPanel(HWND hwnd)
   Panel *p = g_panel;
   if (!p) return;
 
-  // Small fonts for the action hints; created once per session.
-  if (!g_hintFont) g_hintFont = ui::createFont(11, false);
-  if (!g_hintBoldFont) g_hintBoldFont = ui::createFont(11, true);
-  if (!g_boldFont) g_boldFont = ui::createFont(13, true);
+  ui::updateScale(hwnd);
+  ensurePanelFonts();
 
   // --- Servers (stored as "remotes") ------------------------------------
   p->remotesHeader = ui::addControl(hwnd, "BUTTON", "Servers", IDC_SEC_REMOTES,
@@ -2332,10 +2765,10 @@ void buildPanel(HWND hwnd)
                                      WS_TABSTOP,
                                  10, 70, 100, 92);
   ui::listSelectFullRows(p->remoteList);
-  ui::listAddColumn(p->remoteList, 0, "Name", 140);
-  ui::listAddColumn(p->remoteList, 1, "URL", 380);
-  ui::listAddColumn(p->remoteList, 2, "User", 120);
-  ui::listAddColumn(p->remoteList, 3, "Auth", 90);
+  ui::listAddColumn(p->remoteList, 0, "Name", ui::sx(140));
+  ui::listAddColumn(p->remoteList, 1, "URL", ui::sx(380));
+  ui::listAddColumn(p->remoteList, 2, "User", ui::sx(120));
+  ui::listAddColumn(p->remoteList, 3, "Auth", ui::sx(90));
   p->removeRemote = ui::addControl(hwnd, "BUTTON", "Remove", IDC_REMOTE_REMOVE,
                                    BS_OWNERDRAW | WS_TABSTOP, 10, 170, 110, 24);
   createHintBox(hwnd, p->remotesHint);
@@ -2352,9 +2785,9 @@ void buildPanel(HWND hwnd)
                                    WS_TABSTOP,
                                10, 270, 100, 92);
   ui::listSelectFullRows(p->repoList);
-  ui::listAddColumn(p->repoList, 0, "Remote", 140);
-  ui::listAddColumn(p->repoList, 1, "Name", 200);
-  ui::listAddColumn(p->repoList, 2, "Folder", 560);
+  ui::listAddColumn(p->repoList, 0, "Remote", ui::sx(140));
+  ui::listAddColumn(p->repoList, 1, "Name", ui::sx(200));
+  ui::listAddColumn(p->repoList, 2, "Folder", ui::sx(560));
   p->openProjectButton = ui::addControl(hwnd, "BUTTON", "Open", IDC_REPO_OPEN,
                                        BS_OWNERDRAW | WS_TABSTOP, 10, 370, 110, 24);
   p->removeRepo = ui::addControl(hwnd, "BUTTON", "Remove", IDC_REPO_REMOVE,
@@ -2390,10 +2823,10 @@ void buildPanel(HWND hwnd)
                                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER,
                                    10, 576, 100, 80);
   ui::listSelectFullRows(p->incomingList);
-  ui::listAddColumn(p->incomingList, 0, "Hash", 80);
-  ui::listAddColumn(p->incomingList, 1, "Message", 470);
-  ui::listAddColumn(p->incomingList, 2, "Author", 130);
-  ui::listAddColumn(p->incomingList, 3, "Date", 130);
+  ui::listAddColumn(p->incomingList, 0, "Hash", ui::sx(80));
+  ui::listAddColumn(p->incomingList, 1, "Message", ui::sx(470));
+  ui::listAddColumn(p->incomingList, 2, "Author", ui::sx(130));
+  ui::listAddColumn(p->incomingList, 3, "Date", ui::sx(130));
   createHintBox(hwnd, p->projectHint);
 
   // --- History -----------------------------------------------------------
@@ -2409,11 +2842,11 @@ void buildPanel(HWND hwnd)
                                       WS_TABSTOP,
                                   10, 740, 100, 160);
   ui::listSelectFullRows(p->historyList);
-  ui::listAddColumn(p->historyList, 0, "", 40);
-  ui::listAddColumn(p->historyList, 1, "Hash", 75);
-  ui::listAddColumn(p->historyList, 2, "Message", 470);
-  ui::listAddColumn(p->historyList, 3, "Author", 130);
-  ui::listAddColumn(p->historyList, 4, "Date", 130);
+  ui::listAddColumn(p->historyList, 0, "", ui::sx(40));
+  ui::listAddColumn(p->historyList, 1, "Hash", ui::sx(75));
+  ui::listAddColumn(p->historyList, 2, "Message", ui::sx(470));
+  ui::listAddColumn(p->historyList, 3, "Author", ui::sx(130));
+  ui::listAddColumn(p->historyList, 4, "Date", ui::sx(130));
   p->previewButton = ui::addControl(hwnd, "BUTTON", "Review", IDC_PREVIEW,
                                     BS_OWNERDRAW | WS_TABSTOP, 10, 910, 110, 24);
   createHintBox(hwnd, p->historyHint);
@@ -2427,11 +2860,11 @@ void buildPanel(HWND hwnd)
                                     WS_TABSTOP,
                                 10, 1000, 100, 92);
   ui::listSelectFullRows(p->stashList);
-  ui::listAddColumn(p->stashList, 0, "Hash", 70);
-  ui::listAddColumn(p->stashList, 1, "Message", 420);
-  ui::listAddColumn(p->stashList, 2, "Author", 120);
-  ui::listAddColumn(p->stashList, 3, "Date", 130);
-  ui::listAddColumn(p->stashList, 4, "Branch", 120);
+  ui::listAddColumn(p->stashList, 0, "Hash", ui::sx(70));
+  ui::listAddColumn(p->stashList, 1, "Message", ui::sx(420));
+  ui::listAddColumn(p->stashList, 2, "Author", ui::sx(120));
+  ui::listAddColumn(p->stashList, 3, "Date", ui::sx(130));
+  ui::listAddColumn(p->stashList, 4, "Branch", ui::sx(120));
   p->recoverButton = ui::addControl(hwnd, "BUTTON", "Recover", IDC_RECOVER,
                                     BS_OWNERDRAW | WS_TABSTOP, 10, 1100, 110, 24);
   createHintBox(hwnd, p->stashHint);
@@ -2448,10 +2881,16 @@ UI_DLGRET panelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     Panel *p = g_panel;
     if (!p) return 0;
     p->hwnd = hwnd;
+    ui::updateScale(hwnd);
     ui::runBuilder(hwnd);
     ui::applyInitialSize(hwnd, "Git", 960, 880);
+#ifdef _WIN32
+    // Enable a vertical scrollbar for overflow; layout() shows/hides it.
+    SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) | WS_VSCROLL);
+#endif
 
     syncSectionHeaders(*p);
+    applyFontsToPanel(*p);
     layout(*p);
     refreshAll(*p);
     return 0;
@@ -2465,6 +2904,79 @@ UI_DLGRET panelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_SIZE:
       layout(*p);
       return 0; // let SWELL's default dialog proc do its own bookkeeping
+
+#ifdef _WIN32
+    case WM_DPICHANGED:
+      if (ui::handleDpiChanged(hwnd, wParam, lParam))
+      {
+        recreatePanelFonts(*p);
+        layout(*p);
+        ui::refreshWindowDeep(hwnd);
+      }
+      return 1;
+
+    case WM_GETMINMAXINFO:
+    {
+      bool floating = true;
+      if (DockIsChildOfDock)
+      {
+        const int dock = DockIsChildOfDock(hwnd, &floating);
+        if (dock >= 0 && !floating) break;
+      }
+      auto *info = reinterpret_cast<MINMAXINFO *>(lParam);
+      if (!info) break;
+      ui::updateScale(hwnd);
+      RECT pad{0, 0, ui::sx(300), ui::sx(320)};
+      const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+      const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+      AdjustWindowRectEx(&pad, style, FALSE, exStyle);
+      info->ptMinTrackSize.x = pad.right - pad.left;
+      info->ptMinTrackSize.y = pad.bottom - pad.top;
+      return 0;
+    }
+
+    case WM_VSCROLL:
+    {
+      RECT client{};
+      GetClientRect(hwnd, &client);
+      const int viewH = std::max(
+          0, static_cast<int>(client.bottom - client.top) - ui::sx(22) - ui::sx(4));
+      const int maxScroll = std::max(0, p->contentHeight - viewH);
+      int newPos = p->scrollY;
+      switch (LOWORD(wParam))
+      {
+        case SB_LINEUP: newPos -= ui::sx(24); break;
+        case SB_LINEDOWN: newPos += ui::sx(24); break;
+        case SB_PAGEUP: newPos -= viewH; break;
+        case SB_PAGEDOWN: newPos += viewH; break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: newPos = HIWORD(wParam); break;
+        case SB_TOP: newPos = 0; break;
+        case SB_BOTTOM: newPos = maxScroll; break;
+        default: break;
+      }
+      if (newPos < 0) newPos = 0;
+      if (newPos > maxScroll) newPos = maxScroll;
+      if (newPos != p->scrollY)
+      {
+        p->scrollY = newPos;
+        layout(*p);
+      }
+      return 0;
+    }
+
+    case WM_MOUSEWHEEL:
+    {
+      const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+      const int steps = delta / WHEEL_DELTA;
+      if (steps != 0)
+      {
+        p->scrollY -= steps * ui::sx(48);
+        layout(*p);
+      }
+      return 0;
+    }
+#endif
 
     // Dark chrome: the panel paints its own background and text colours.
     case WM_ERASEBKGND:
@@ -2772,12 +3284,37 @@ UI_DLGRET panelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       return 0;
     }
 
+    case WM_CONTEXTMENU:
+    {
+      POINT pt{};
+      if (lParam == static_cast<LPARAM>(-1))
+      {
+        GetCursorPos(&pt);
+      }
+      else
+      {
+        pt.x = GET_X_LPARAM(lParam);
+        pt.y = GET_Y_LPARAM(lParam);
+      }
+      if (isPanelBackgroundHit(hwnd, pt))
+      {
+        showPanelContextMenu(hwnd, pt.x, pt.y);
+        return 1;
+      }
+      return 0;
+    }
+
     case WM_CLOSE:
+      g_userClosed = true;
       DestroyWindow(hwnd);
       return 1;
 
     case WM_DESTROY:
+      if (g_saveStateOnDestroy) captureDockStateFromWindow();
+      if (DockWindowRemove) DockWindowRemove(hwnd);
       p->hwnd = nullptr;
+      g_saveStateOnDestroy = true;
+      notifyToolbar();
       return 1;
 
     default:
@@ -2786,18 +3323,31 @@ UI_DLGRET panelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
   return 0;
 }
 
-} // namespace
-
-void open()
+void destroyPanelWindow()
 {
   if (g_panel && g_panel->hwnd)
   {
+    const HWND hwnd = g_panel->hwnd;
+    if (DockWindowRemove) DockWindowRemove(hwnd);
+    DestroyWindow(hwnd);
+    if (g_panel) g_panel->hwnd = nullptr;
+  }
+}
+
+void showPanelWindow(bool fromScreenset)
+{
+  if (g_panel && g_panel->hwnd)
+  {
+    ShowWindow(g_panel->hwnd, SW_SHOW);
+    if (DockWindowActivate) DockWindowActivate(g_panel->hwnd);
     SetForegroundWindow(g_panel->hwnd);
+    notifyToolbar();
     return;
   }
 
   if (!g_panel) g_panel = new Panel();
   store().ensureLoaded();
+  if (!fromScreenset) loadDockStateFromSettings();
 
   // An SSH server that is not in this machine's known_hosts file (always the
   // case on Windows, which has no OpenSSH configuration) is trusted once the
@@ -2809,25 +3359,101 @@ void open()
                            "\n\nAccept this key and remember it for this host?\n"
                            "Only accept it if it belongs to the server you expect.");
   });
+
   HWND parent = GetMainHwnd ? GetMainHwnd() : nullptr;
-  HWND hwnd = ui::createWindow(parent, "Git", 960, 880, buildPanel, panelProc, 0);
-  if (hwnd)
+  HWND hwnd = ui::createWindow(parent, "Git", 960, 880, buildPanel, panelProc, 0, true);
+  if (!hwnd) return;
+
+  // Prefer the last docked/floating choice. Pristine state defaults to floating.
+  const bool wantDock = (g_dockState.state & 2) != 0;
+
+  if (wantDock && DockWindowAddEx)
   {
-    layout(*g_panel);
-    refresh();
-    // Deep repaint on open: the controls were created while the window was being
-    // shown, and a couple of them would otherwise keep an unpainted corner.
-    ui::refreshWindowDeep(hwnd);
+    if (Dock_UpdateDockID) Dock_UpdateDockID(kDockIdent, g_dockState.whichdock);
+    DockWindowAddEx(hwnd, "Git", kDockIdent, true);
+    g_dockState.state |= 2;
   }
+  else
+  {
+    g_dockState.state &= ~2;
+    if ((g_dockState.right > g_dockState.left) && (g_dockState.bottom > g_dockState.top))
+    {
+      SetWindowPos(hwnd, nullptr, g_dockState.left, g_dockState.top,
+                   g_dockState.right - g_dockState.left, g_dockState.bottom - g_dockState.top,
+                   SWP_NOZORDER);
+    }
+  }
+
+  g_dockState.state |= 1;
+  g_userClosed = false;
+  layout(*g_panel);
+  refresh();
+  ui::refreshWindowDeep(hwnd);
+  if (wantDock && DockWindowActivate) DockWindowActivate(hwnd);
+  SetForegroundWindow(hwnd);
+  notifyToolbar();
 }
 
+} // namespace
+
+void registerHost()
+{
+  store().ensureLoaded();
+  loadDockStateFromSettings();
+  if (!screenset_registerNew) return;
+  if (g_screensetRegistered && screenset_unregister)
+    screenset_unregister(const_cast<char *>(kDockIdent));
+  screenset_registerNew(const_cast<char *>(kDockIdent), screensetCallback, nullptr);
+  g_screensetRegistered = true;
+}
+
+void unregisterHost()
+{
+  close();
+  if (g_screensetRegistered && screenset_unregister)
+  {
+    screenset_unregister(const_cast<char *>(kDockIdent));
+    g_screensetRegistered = false;
+  }
+  destroyPanelFonts();
+  g_actionCommand = 0;
+}
+
+void setActionCommand(int commandId) { g_actionCommand = commandId; }
+
+void refreshToolbarState() { notifyToolbar(); }
+
+void open()
+{
+  g_userClosed = false;
+  showPanelWindow(false);
+}
+
+void toggle()
+{
+  if (isOpen())
+  {
+    g_userClosed = true;
+    destroyPanelWindow();
+    delete g_panel;
+    g_panel = nullptr;
+    notifyToolbar();
+    return;
+  }
+  open();
+}
+
+// HWND presence is the toggle: a docker tab that is not front may fail
+// IsWindowVisible while the panel is still open for toolbar/menu state.
 bool isOpen() { return g_panel && g_panel->hwnd; }
 
 void close()
 {
-  if (g_panel && g_panel->hwnd) DestroyWindow(g_panel->hwnd);
+  g_userClosed = true;
+  destroyPanelWindow();
   delete g_panel;
   g_panel = nullptr;
+  notifyToolbar();
 }
 
 void refresh()

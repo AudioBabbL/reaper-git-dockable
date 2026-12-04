@@ -13,6 +13,17 @@
 #define REAPERAPI_WANT_EnumProjects
 #define REAPERAPI_WANT_IsProjectDirty
 #define REAPERAPI_WANT_Main_openProject
+#define REAPERAPI_WANT_DockWindowAddEx
+#define REAPERAPI_WANT_DockWindowRemove
+#define REAPERAPI_WANT_DockWindowActivate
+#define REAPERAPI_WANT_DockWindowRefreshForHWND
+#define REAPERAPI_WANT_DockIsChildOfDock
+#define REAPERAPI_WANT_Dock_UpdateDockID
+#define REAPERAPI_WANT_GetConfigWantsDock
+#define REAPERAPI_WANT_screenset_registerNew
+#define REAPERAPI_WANT_screenset_unregister
+#define REAPERAPI_WANT_RefreshToolbar
+#define REAPERAPI_WANT_RefreshToolbar2
 
 #include "reaper_plugin.h"
 #include "reaper_plugin_functions.h"

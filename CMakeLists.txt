@@ -110,6 +110,8 @@ set(REAPER_GIT_SOURCES
   src/git_service.cpp
   src/panel.cpp
   src/settings.cpp
+  src/toolbar_icons.cpp
+  src/toolbar_icons_data.cpp
   src/ui.cpp
 )
 
@@ -186,3 +188,48 @@ foreach(config IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
     RUNTIME_OUTPUT_DIRECTORY_${config} "${CMAKE_BINARY_DIR}/bin"
   )
 endforeach()
+
+# Local Windows deploy: copy the built module into this machine's REAPER
+# UserPlugins folder after every successful build. Toolbar icons are also
+# embedded in the DLL and extracted at load time into GetResourcePath()/Data.
+# Host must be Windows too: a MinGW cross-build from Linux has WIN32 set for
+# the target but no PowerShell / D: path, and the step would fail the build.
+if(WIN32 AND CMAKE_HOST_WIN32)
+  set(REAPER_GIT_DEPLOY_DIR "D:/REAPER/UserPlugins" CACHE PATH
+      "Destination folder for the built reaper_git.dll")
+  set(REAPER_GIT_DATA_DIR "D:/REAPER/Data" CACHE PATH
+      "Destination Data folder for toolbar icons (optional local mirror)")
+  # Use a small PowerShell helper so a locked UserPlugins DLL (REAPER running)
+  # does not fail the build; icons still deploy.
+  set(_reaper_git_deploy_ps1 "${CMAKE_CURRENT_BINARY_DIR}/deploy_local.ps1")
+  file(WRITE "${_reaper_git_deploy_ps1}" [=[
+$ErrorActionPreference = 'Continue'
+$dllSrc = $args[0]
+$dllDstDir = $args[1]
+$dataDir = $args[2]
+$iconsRoot = $args[3]
+New-Item -ItemType Directory -Force -Path $dllDstDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'toolbar_icons\150') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'toolbar_icons\200') | Out-Null
+try { Copy-Item -Force $dllSrc (Join-Path $dllDstDir (Split-Path $dllSrc -Leaf)) } catch { Write-Host "DLL deploy skipped (file locked?): $_" }
+$pairs = @(
+  @('toolbar_reaper_git.png', 'toolbar_icons\toolbar_reaper_git.png'),
+  @('toolbar_reaper_git_on.png', 'toolbar_icons\toolbar_reaper_git_on.png'),
+  @('150\toolbar_reaper_git.png', 'toolbar_icons\150\toolbar_reaper_git.png'),
+  @('150\toolbar_reaper_git_on.png', 'toolbar_icons\150\toolbar_reaper_git_on.png'),
+  @('200\toolbar_reaper_git.png', 'toolbar_icons\200\toolbar_reaper_git.png'),
+  @('200\toolbar_reaper_git_on.png', 'toolbar_icons\200\toolbar_reaper_git_on.png')
+)
+foreach ($p in $pairs) {
+  Copy-Item -Force (Join-Path $iconsRoot $p[0]) (Join-Path $dataDir $p[1])
+}
+]=])
+  add_custom_command(TARGET reaper_git POST_BUILD
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${_reaper_git_deploy_ps1}"
+            "$<TARGET_FILE:reaper_git>"
+            "${REAPER_GIT_DEPLOY_DIR}"
+            "${REAPER_GIT_DATA_DIR}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/toolbar_icons"
+    COMMENT "Deploying reaper_git.dll and toolbar icons"
+  )
+endif()

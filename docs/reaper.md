@@ -9,6 +9,7 @@ Everything it needs from the host comes through REAPER's plug-in API.
 - [Purpose](#purpose)
 - [Entry point and registration](#entry-point-and-registration)
 - [API surface](#api-surface)
+- [Docking and screensets](#docking-and-screensets)
 - [Projects and the repository](#projects-and-the-repository)
   - [Finding the project](#finding-the-project)
   - [Loading a project](#loading-a-project)
@@ -49,6 +50,8 @@ project can be shared with someone who does not have the extension.
 - A `timer` callback runs on the main thread and is used to notice project
   changes.
 - `ext_name` is registered as `reaper_git` for identification.
+- `panel::registerHost()` registers the screenset id after the API loads;
+  `panel::unregisterHost()` tears it down on unload.
 
 ## API surface
 
@@ -64,6 +67,38 @@ Only what is needed is requested, in `src/reaper_api.h`:
 | `IsProjectDirty` | Whether the project has unsaved changes. |
 | `Main_openProject` | Reloading a project after the repository changed its files. |
 | `GetProjectPath` | Recording path; requested but not used by the panel today. |
+| `DockWindowAddEx` | Attach the panel HWND to REAPER's docker under a stable id. |
+| `DockWindowRemove` | Detach on destroy / unload. |
+| `DockWindowActivate` | Bring the docked/floating panel to front. |
+| `DockWindowRefreshForHWND` | Refresh docker chrome after a dock toggle. |
+| `DockIsChildOfDock` | Query docked vs floating. |
+| `Dock_UpdateDockID` | Restore which docker slot the id prefers. |
+| `GetConfigWantsDock` | Initial dock preference when no floating geometry exists yet. |
+| `screenset_registerNew` / `screenset_unregister` | Persist visibility and dock/float across screensets and sessions. |
+
+## Docking and screensets
+
+- The panel is a resizable modeless dialog. It starts **floating**; docking
+  calls `DockWindowAddEx(hwnd, "Git", "reaper_git_panel", …)`.
+- Screenset id `reaper_git_panel` implements `GETHWND`, `IS_DOCKED`,
+  `SWITCH_DOCK`, `LOAD_STATE`, `SAVE_STATE` and `WANT_STATE_SIZE`.
+- Screenset blobs store visibility, docked flag, docker index and floating
+  rectangle (little-endian ints). The same dock/float geometry is also written
+  to `reaper_git.json` under `panel`, so it restores after a normal restart
+  even when no screenset was applied. Docker slot preference also uses the
+  ident string via `Dock_UpdateDockID`.
+- **Git: Panel** is a toggle action (`toggleaction` + `RefreshToolbar`): on in
+  the Actions list and on toolbar buttons while the window is visible. File →
+  Git shows a checkmark when open. Running the action again closes the panel.
+- Default toolbar art is `toolbar_reaper_git` / `toolbar_reaper_git_on`.
+  PNG strips are embedded and written on load to `Data/toolbar_icons/` plus
+  `150/` and `200/` (tile sizes 35 / 52 / 70). `toolbar_icon_map` returns the
+  base or `_on` name from the panel's open state — map-supplied icons do not
+  get REAPER's automatic `_on` / frame-3 toggle pairing, so the extension
+  selects the lit strip itself and calls `RefreshToolbar2`.
+- Floating windows expose Dock/Undock and Close on right-click of the panel
+  background (`WM_CONTEXTMENU`). When docked, REAPER's docker tab menu covers
+  the same ground.
 
 ## Projects and the repository
 

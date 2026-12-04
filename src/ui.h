@@ -36,7 +36,21 @@ namespace ui
 // Creates the dialog's child controls. Runs once, when the window exists.
 using BuildProc = void (*)(HWND);
 
+// --- DPI / layout scale ----------------------------------------------------
+// Layout constants are authored at 96 DPI. Call updateScale(hwnd) before using
+// sx()/scaleFactor(); createFont() and comboHeight() honour the active scale.
+// One scale source per platform (system window DPI on Windows, SWELL scaling
+// elsewhere) so REAPER/SWELL are never multiplied on top.
+void updateScale(HWND hwnd);
+double scaleFactor();
+int sx(int logicalPixels);
+int windowDpi(HWND hwnd);
+// Windows: handles WM_DPICHANGED (applies suggested rect, updates scale).
+// Returns true when the message was consumed.
+bool handleDpiChanged(HWND hwnd, WPARAM wParam, LPARAM lParam);
+
 // Small helper fonts for the action hints (bold for the button titles).
+// `height` is a 96-DPI logical size; the active scale is applied.
 HFONT createFont(int height, bool bold);
 void setFont(HWND control, HFONT font);
 // Font every control is created with. On Windows it is the system dialog font,
@@ -73,12 +87,15 @@ bool themeMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT *re
 void setWarningText(HWND control, bool warning);
 
 // Modal dialog; returns the value passed to EndDialog().
+// width/height are 96-DPI logical pixels and are scaled for the parent window.
 INT_PTR showModal(HWND parent, const char *title, int width, int height, BuildProc build,
                   DLGPROC proc, LPARAM param);
 
 // Modeless top-level window; returns its HWND (or nullptr).
+// width/height are 96-DPI logical pixels. `resizable` adds a thick frame so the
+// panel can float and dock at arbitrary sizes.
 HWND createWindow(HWND parent, const char *title, int width, int height, BuildProc build,
-                  DLGPROC proc, LPARAM param);
+                  DLGPROC proc, LPARAM param, bool resizable = false);
 
 // Call from a dialog proc's initialization branch. On Windows the controls are
 // built here; on Linux SWELL already built them while creating the window.
@@ -116,6 +133,7 @@ void comboClear(HWND combo);
 int comboHeight();
 
 void listAddColumn(HWND list, int index, const std::string &title, int width);
+void listSetColumnWidth(HWND list, int index, int width);
 int listAddRow(HWND list, const std::vector<std::string> &cells);
 void listClear(HWND list);
 int listSelection(HWND list);
