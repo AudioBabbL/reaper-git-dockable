@@ -1,6 +1,8 @@
-# Reaper Git
+# Reaper Git (dockable fork)
 
 A git client inside Reaper DAW.
+
+This is a fork of [hugoaboud/reaper-git](https://github.com/hugoaboud/reaper-git) with a dockable panel, toggle action, improved resizing, and custom toolbar icons. Plugin binaries stay named `reaper_git` so they remain a drop-in replacement.
 
 ![banner](docs/banner.png)
 
@@ -12,7 +14,7 @@ This is a plugin built for musicians and producers who want to:
 
 ## How to Install
 
-Download the [latest release](https://github.com/hugoaboud/reaper-git/releases/latest) for your operating system. It's a single file, which should be added to the `UserPlugins` folder of reaper.
+Download the [latest release](https://github.com/AudioBabbL/reaper-git-dockable/releases/latest) for your operating system. It's a single file (`reaper_git.dll` on Windows, `reaper_git.so` on Linux), which should be added to the `UserPlugins` folder of reaper.
 
 - Windows: `C:\Users\XYZ\AppData\Roaming\REAPER\UserPlugins`
 - Linux: `/home/XYZ/.config/REAPER/UserPlugins`
@@ -130,16 +132,16 @@ The `Stash` section shows stashed commits, which can be recovered later when not
 There are 3 ways you can contribute:
 
 - Share with your friends
-- [Buy me a coffee](https://www.paypal.com/donate/?hosted_button_id=BYN9HW988KHHE)
-- Contribute with code, docs, translations, issues, etc.
+- Support the [original author](https://github.com/hugoaboud/reaper-git) ([Buy me a coffee](https://www.paypal.com/donate/?hosted_button_id=BYN9HW988KHHE))
+- Contribute with code, docs, translations, issues, etc. on this fork
 
 ## How to Build
 
-> The build was only tested on Linux (cross-compiled for Windows).
+> Primary build path: Linux (native `.so`) and Linux cross-compile for Windows (MinGW `.dll`).
 
 Clone the repo and run the build script:
 ```sh
-git clone --recurse-submodules https://github.com/hugoaboud/reaper-git.git
+git clone --recurse-submodules https://github.com/AudioBabbL/reaper-git-dockable.git
 sh scripts/build.sh
 ```
 
